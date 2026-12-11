@@ -248,6 +248,13 @@ category:category_id(
     return division_ids
 
 
+def _is_not_official_lineup_row(row: Dict) -> bool:
+    """True when the row's parent event is explicitly marked lineup_official=False."""
+    division = row.get("division") or {}
+    event = division.get("event") or {}
+    return isinstance(event, dict) and event.get("lineup_official") is False
+
+
 def fetch_upcoming_lineup_rows(
     *,
     supabase_client=None,
@@ -257,6 +264,9 @@ def fetch_upcoming_lineup_rows(
 ) -> List[Dict]:
     """
     Result rows for upcoming events with unfinalized lineups (place IS NULL).
+
+    Skips rows whose parent event is explicitly marked lineup_official=False
+    (confirmed athletes before the official IFBB lineup is out).
 
     Optional created_at bounds (ISO timestamps). When created_since_exclusive is
     True, uses strictly greater than created_since_iso (avoids re-processing the
@@ -276,7 +286,7 @@ division:division_id(
     category_enhancement:category_enhancement_id(name),
     category_age:category_age_id(name)
   ),
-  event:event_id(start_date, id, competition:competition_id(name))
+  event:event_id(start_date, id, lineup_official, competition:competition_id(name))
 )
 """.strip()
 
@@ -289,7 +299,8 @@ division:division_id(
     if created_until_iso:
         query = query.lte("created_at", created_until_iso)
     response = query.execute()
-    return response.data or []
+    rows = response.data or []
+    return [row for row in rows if not _is_not_official_lineup_row(row)]
 
 
 def fetch_division_event_start_date(division_id: str) -> Optional[str]:

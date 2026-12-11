@@ -162,6 +162,8 @@ def _filter_upcoming(rows: Iterable[Dict[str, Any]], today_utc) -> List[Dict[str
     for row in rows:
         division = row.get("division") or {}
         ev = division.get("event") or {}
+        if isinstance(ev, dict) and ev.get("lineup_official") is False:
+            continue
         d = _parse_start_date(ev.get("start_date"))
         if d is None:
             continue
