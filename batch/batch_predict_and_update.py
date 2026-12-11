@@ -21,10 +21,12 @@ Required / optional vars
 - Database client key (first available wins): ``SUPABASE_SERVICE_ROLE_KEY``, else
   ``SUPABASE_ANON_KEY``.
 
-Edge Function Bearer token (JWT)
+Edge Function backend credential
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-- ``SUPABASE_FUNCTIONS_JWT``: if set, used as the ``Authorization: Bearer …`` token.
-- Else ``SUPABASE_ANON_KEY``, else ``SUPABASE_SERVICE_ROLE_KEY``.
+- ``SUPABASE_FUNCTIONS_JWT``: optional backend credential override (legacy
+  service-role JWT or the project's configured backend secret; never a user JWT).
+- Else ``SUPABASE_SERVICE_ROLE_KEY``. There is no anonymous-key write fallback.
+- ``--dry-run`` only reads data and does not require a write credential.
 
 Edge Function URL
 ^^^^^^^^^^^^^^^^^^
@@ -56,6 +58,8 @@ from dotenv import load_dotenv
 _SCRIPT_DIR = Path(__file__).resolve().parent
 _ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_ROOT))
+
+from predictor.data_fetcher import is_not_official_lineup_row
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -94,19 +98,17 @@ def _configure_supabase_env(base_url: str, db_key: str) -> None:
     os.environ["SUPABASE_ANON_KEY"] = db_key
 
 
-def _functions_bearer_jwt() -> str:
+def _functions_backend_token() -> str:
     explicit = os.environ.get("SUPABASE_FUNCTIONS_JWT", "").strip()
     if explicit:
         return explicit
-    anon = os.environ.get("SUPABASE_ANON_KEY", "").strip()
-    if anon:
-        return anon
     sr = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
     if sr:
         return sr
     raise RuntimeError(
-        "Need SUPABASE_FUNCTIONS_JWT, SUPABASE_ANON_KEY, or SUPABASE_SERVICE_ROLE_KEY "
-        "for Edge Function Bearer token."
+        "Prediction writes require SUPABASE_SERVICE_ROLE_KEY or a backend "
+        "credential in SUPABASE_FUNCTIONS_JWT; anonymous keys cannot write. "
+        "Use --dry-run for read-only prediction previews."
     )
 
 
@@ -160,6 +162,8 @@ def _parse_start_date(raw: Optional[str]):
 def _filter_upcoming(rows: Iterable[Dict[str, Any]], today_utc) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for row in rows:
+        if is_not_official_lineup_row(row):
+            continue
         division = row.get("division") or {}
         ev = division.get("event") or {}
         d = _parse_start_date(ev.get("start_date"))
@@ -229,7 +233,7 @@ def run_batch(
 
     try:
         base_url, db_key = _supabase_keys()
-        bearer = _functions_bearer_jwt()
+        bearer = "" if dry_run else _functions_backend_token()
         fn_url = _functions_url(base_url)
     except Exception as e:
         _LOGGER.critical("Configuration error: %s", e)
@@ -283,13 +287,13 @@ def run_batch(
         created_until = end.isoformat()
         if previous_run:
             _LOGGER.info(
-                "Result window: after %s through %s (since last batch run)",
+                "Result window: after %s through %s (since last batch run, plus unpredicted official catch-up)",
                 created_since,
                 created_until,
             )
         else:
             _LOGGER.info(
-                "No previous batch run — bootstrap window %s through %s",
+                "No previous batch run: bootstrap window %s through %s (plus unpredicted official catch-up)",
                 created_since,
                 created_until,
             )
@@ -302,6 +306,8 @@ def run_batch(
             created_since_iso=created_since,
             created_until_iso=created_until,
             created_since_exclusive=since_exclusive,
+            min_start_date_iso=today_utc.isoformat(),
+            include_unpredicted=not all_upcoming,
         )
     except Exception as e:
         _LOGGER.critical("Failed to fetch upcoming lineups: %s", e)
@@ -528,6 +534,10 @@ def run_batch(
         dry_run,
         version or "?",
     )
+
+    if divisions_failed:
+        _LOGGER.error("Batch incomplete; keeping the previous cursor so failed predictions can be retried")
+        return 1
 
     if not dry_run and since_last_run:
         save_last_run_at(run_started_at)
