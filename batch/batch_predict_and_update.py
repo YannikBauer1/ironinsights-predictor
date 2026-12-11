@@ -57,6 +57,8 @@ _SCRIPT_DIR = Path(__file__).resolve().parent
 _ROOT = _SCRIPT_DIR.parent
 sys.path.insert(0, str(_ROOT))
 
+from predictor.data_fetcher import is_not_official_lineup_row
+
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -160,10 +162,10 @@ def _parse_start_date(raw: Optional[str]):
 def _filter_upcoming(rows: Iterable[Dict[str, Any]], today_utc) -> List[Dict[str, Any]]:
     out: List[Dict[str, Any]] = []
     for row in rows:
+        if is_not_official_lineup_row(row):
+            continue
         division = row.get("division") or {}
         ev = division.get("event") or {}
-        if isinstance(ev, dict) and ev.get("lineup_official") is False:
-            continue
         d = _parse_start_date(ev.get("start_date"))
         if d is None:
             continue
@@ -278,6 +280,10 @@ def run_batch(
     if all_upcoming:
         pass
     elif since_last_run:
+        # Note (#411/#415): --since-last-run filters by result.created_at. If an event
+        # with earlier confirmed rows is later marked official via mark_lineup_official
+        # without adding new rows, re-run without --since-last-run (e.g. --all-upcoming,
+        # or a future --event-id / predicted_place IS NULL scan) so those rows get scored.
         start, end, since_exclusive = result_created_window(
             run_started_at, previous_run
         )

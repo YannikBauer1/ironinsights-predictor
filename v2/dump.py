@@ -16,6 +16,8 @@ OUT = HERE / "data" / "results.csv"
 INACTIVE = HERE / "data" / "inactive_athletes.json"
 INACTIVE_SQL = "select a.person_id, p.name_short as name from athlete a join person p on p.id = a.person_id where not a.active"
 
+# Rule (#411): when v2 reads live upcoming lineups for Odds or Power Ranking,
+# exclude upcoming events where e.lineup_official is false (confirmed-only lists).
 SQL = """
 select r.id result_id, r.athlete_id, a.person_id, p.name person_slug, p.name_short person_name, p.sex,
        p.birthdate, p.country_code person_country,

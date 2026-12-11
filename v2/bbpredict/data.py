@@ -94,6 +94,8 @@ def load_frame(path: Path = DATA) -> pd.DataFrame:
 
 
 def load_contests(path: Path = DATA) -> list[Contest]:
+    # Rule (#411): live Odds and Power Ranking built on v2 must skip upcoming events
+    # where event.lineup_official is False (confirmed athletes before official IFBB lineup).
     df = load_frame(path)
     df = df.sort_values(["date", "event_id", "division_id", "place"], na_position="last")
     contests = []

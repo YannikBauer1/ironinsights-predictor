@@ -248,7 +248,7 @@ category:category_id(
     return division_ids
 
 
-def _is_not_official_lineup_row(row: Dict) -> bool:
+def is_not_official_lineup_row(row: Dict) -> bool:
     """True when the row's parent event is explicitly marked lineup_official=False."""
     division = row.get("division") or {}
     event = division.get("event") or {}
@@ -266,11 +266,14 @@ def fetch_upcoming_lineup_rows(
     Result rows for upcoming events with unfinalized lineups (place IS NULL).
 
     Skips rows whose parent event is explicitly marked lineup_official=False
-    (confirmed athletes before the official IFBB lineup is out).
+    (confirmed athletes before the official IFBB lineup is out, #411).
 
     Optional created_at bounds (ISO timestamps). When created_since_exclusive is
     True, uses strictly greater than created_since_iso (avoids re-processing the
-    previous run's upper bound).
+    previous run's upper bound). Note: when an event with earlier confirmed rows
+    is later marked official (#415) without inserting new result rows, a
+    created_at window will not pick up those older rows; re-run without
+    created_since_iso (e.g. --all-upcoming) or with a predicted_place IS NULL scan.
     """
     supabase = supabase_client or get_supabase_client()
     if not supabase:
@@ -300,7 +303,7 @@ division:division_id(
         query = query.lte("created_at", created_until_iso)
     response = query.execute()
     rows = response.data or []
-    return [row for row in rows if not _is_not_official_lineup_row(row)]
+    return [row for row in rows if not is_not_official_lineup_row(row)]
 
 
 def fetch_division_event_start_date(division_id: str) -> Optional[str]:
