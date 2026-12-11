@@ -255,33 +255,78 @@ def is_not_official_lineup_row(row: Dict) -> bool:
     return isinstance(event, dict) and event.get("lineup_official") is False
 
 
+def _fetch_paginated_lineup_rows(
+    supabase,
+    select: str,
+    *,
+    created_since_iso: Optional[str] = None,
+    created_until_iso: Optional[str] = None,
+    created_since_exclusive: bool = False,
+    min_start_date_iso: Optional[str] = None,
+    unpredicted_only: bool = False,
+    page_size: int = 1000,
+) -> List[Dict]:
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+    rows: List[Dict] = []
+    offset = 0
+    while True:
+        query = (
+            supabase.table("result")
+            .select(select)
+            .is_("place", "null")
+            .eq("division.event.lineup_official", True)
+        )
+        if min_start_date_iso:
+            query = query.gte("division.event.start_date", min_start_date_iso)
+        if unpredicted_only:
+            query = query.is_("predicted_place", "null")
+        if created_since_iso:
+            if created_since_exclusive:
+                query = query.gt("created_at", created_since_iso)
+            else:
+                query = query.gte("created_at", created_since_iso)
+        if created_until_iso:
+            query = query.lte("created_at", created_until_iso)
+        response = query.order("id").range(offset, offset + page_size - 1).execute()
+        batch = response.data or []
+        rows.extend(batch)
+        if len(batch) < page_size:
+            break
+        offset += page_size
+    return [row for row in rows if not is_not_official_lineup_row(row)]
+
+
 def fetch_upcoming_lineup_rows(
     *,
     supabase_client=None,
     created_since_iso: Optional[str] = None,
     created_until_iso: Optional[str] = None,
     created_since_exclusive: bool = False,
+    min_start_date_iso: Optional[str] = None,
+    unpredicted_only: bool = False,
+    include_unpredicted: bool = False,
+    page_size: int = 1000,
 ) -> List[Dict]:
     """
     Result rows for upcoming events with unfinalized lineups (place IS NULL).
 
-    Skips rows whose parent event is explicitly marked lineup_official=False
-    (confirmed athletes before the official IFBB lineup is out, #411).
+    Filters in PostgREST to events where lineup_official = true via inner joins
+    (skipping confirmed athletes before the official IFBB lineup is out, #411)
+    and paginates deterministically by id so >1000 rows are never dropped.
 
-    Optional created_at bounds (ISO timestamps). When created_since_exclusive is
-    True, uses strictly greater than created_since_iso (avoids re-processing the
-    previous run's upper bound). Note: when an event with earlier confirmed rows
-    is later marked official (#415) without inserting new result rows, a
-    created_at window will not pick up those older rows; re-run without
-    created_since_iso (e.g. --all-upcoming) or with a predicted_place IS NULL scan.
+    When include_unpredicted is True alongside a created_at window, also runs a
+    catch-up query for any official upcoming rows with predicted_place IS NULL
+    so athletes confirmed earlier get scored as soon as the event flips to
+    lineup_official = true.
     """
     supabase = supabase_client or get_supabase_client()
     if not supabase:
         return []
 
     select = """
-id, division_id, athlete_id, created_at,
-division:division_id(
+id, division_id, athlete_id, created_at, predicted_place,
+division:division_id!inner(
   id,
   event_id,
   category:category_id(
@@ -289,21 +334,38 @@ division:division_id(
     category_enhancement:category_enhancement_id(name),
     category_age:category_age_id(name)
   ),
-  event:event_id(start_date, id, lineup_official, competition:competition_id(name))
+  event:event_id!inner(start_date, id, lineup_official, competition:competition_id(name))
 )
 """.strip()
 
-    query = supabase.table("result").select(select).is_("place", "null")
-    if created_since_iso:
-        if created_since_exclusive:
-            query = query.gt("created_at", created_since_iso)
-        else:
-            query = query.gte("created_at", created_since_iso)
-    if created_until_iso:
-        query = query.lte("created_at", created_until_iso)
-    response = query.execute()
-    rows = response.data or []
-    return [row for row in rows if not is_not_official_lineup_row(row)]
+    rows = _fetch_paginated_lineup_rows(
+        supabase,
+        select,
+        created_since_iso=created_since_iso,
+        created_until_iso=created_until_iso,
+        created_since_exclusive=created_since_exclusive,
+        min_start_date_iso=min_start_date_iso,
+        unpredicted_only=unpredicted_only,
+        page_size=page_size,
+    )
+
+    if include_unpredicted and not unpredicted_only and (created_since_iso or created_until_iso):
+        catchup_rows = _fetch_paginated_lineup_rows(
+            supabase,
+            select,
+            min_start_date_iso=min_start_date_iso,
+            unpredicted_only=True,
+            page_size=page_size,
+        )
+        seen_ids = {row.get("id") for row in rows if row.get("id") is not None}
+        for row in catchup_rows:
+            row_id = row.get("id")
+            if row_id is None or row_id not in seen_ids:
+                if row_id is not None:
+                    seen_ids.add(row_id)
+                rows.append(row)
+
+    return rows
 
 
 def fetch_division_event_start_date(division_id: str) -> Optional[str]:
