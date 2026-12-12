@@ -18935,35 +18935,52 @@ def fetch_head_to_head_data(athlete_ids: List[str], supabase_client=None,
         division_events: Dict[Tuple[str, str], Dict[str, Dict]] = defaultdict(dict)
         now = datetime.now(timezone.utc)
 
-        for athlete_id in athlete_ids:
-            resp = supabase_client.table('result').select(
-                'athlete_id, place, division_id, created_at, '
-                'division:division_id(event:event_id(id, start_date, end_date, year))'
-            ).eq('athlete_id', athlete_id).not_.is_('place', 'null').execute()
-
-            for row in resp.data or []:
-                if not row.get('place') or not row.get('division_id'):
-                    continue
-
-                division = row.get('division') or {}
-                event = division.get('event') or {}
-                event_id = event.get('id')
-                if not event_id:
-                    continue
-
-                if before_date:
-                    event_cutoff = _event_cutoff_from_record(event)
-                    if not _is_strictly_before_event_date(event_cutoff, before_date):
+        unique_ids = list(dict.fromkeys(athlete_ids))
+        page_size = 1000
+        for chunk_start in range(0, len(unique_ids), 40):
+            chunk = unique_ids[chunk_start:chunk_start + 40]
+            offset = 0
+            while True:
+                resp = (
+                    supabase_client.table('result')
+                    .select(
+                        'athlete_id, place, division_id, created_at, '
+                        'division:division_id(event:event_id(id, start_date, end_date, year))'
+                    )
+                    .in_('athlete_id', chunk)
+                    .not_.is_('place', 'null')
+                    .order('id')
+                    .range(offset, offset + page_size - 1)
+                    .execute()
+                )
+                rows = resp.data or []
+                for row in rows:
+                    athlete_id = row.get('athlete_id')
+                    if not athlete_id or not row.get('place') or not row.get('division_id'):
                         continue
 
-                key = (event_id, row['division_id'])
-                existing = division_events[key].get(athlete_id)
-                place = row['place']
-                if existing is None or place < existing['place']:
-                    division_events[key][athlete_id] = {
-                        'place': place,
-                        'date': row.get('created_at'),
-                    }
+                    division = row.get('division') or {}
+                    event = division.get('event') or {}
+                    event_id = event.get('id')
+                    if not event_id:
+                        continue
+
+                    if before_date:
+                        event_cutoff = _event_cutoff_from_record(event)
+                        if not _is_strictly_before_event_date(event_cutoff, before_date):
+                            continue
+
+                    key = (event_id, row['division_id'])
+                    existing = division_events[key].get(athlete_id)
+                    place = row['place']
+                    if existing is None or place < existing['place']:
+                        division_events[key][athlete_id] = {
+                            'place': place,
+                            'date': row.get('created_at'),
+                        }
+                if len(rows) < page_size:
+                    break
+                offset += page_size
 
         for (_event_id, _div_id), athletes in division_events.items():
             lineup_in_division = {aid: data for aid, data in athletes.items() if aid in lineup}

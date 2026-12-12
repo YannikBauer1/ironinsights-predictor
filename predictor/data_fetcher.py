@@ -15,11 +15,22 @@ SUPABASE_URL = os.getenv('SUPABASE_URL', '')
 SUPABASE_KEY = os.getenv('SUPABASE_ANON_KEY', '')
 
 
+_cached_supabase_client = None
+_cached_supabase_key = None
+
+
 def get_supabase_client():
-    """Create and return Supabase client."""
+    """Return a reused Supabase client for the current URL/key pair."""
+    global _cached_supabase_client, _cached_supabase_key
+    url = os.getenv('SUPABASE_URL', SUPABASE_URL)
+    key = os.getenv('SUPABASE_ANON_KEY', SUPABASE_KEY)
+    if _cached_supabase_client is not None and _cached_supabase_key == (url, key):
+        return _cached_supabase_client
     try:
         from supabase import create_client
-        return create_client(SUPABASE_URL, SUPABASE_KEY)
+        _cached_supabase_client = create_client(url, key)
+        _cached_supabase_key = (url, key)
+        return _cached_supabase_client
     except ImportError:
         print("Error: supabase package not installed")
         print("Run: pip install supabase")
@@ -680,6 +691,176 @@ def fetch_athlete_history(athlete_id: str, before_date: Optional[str] = None) ->
         'wins': wins,
         'last_show_date': last_show_date
     }
+
+
+def _build_profile_from_rows(
+    athlete_id: str,
+    name: str,
+    result_rows: List[Dict],
+    before_date: Optional[str] = None,
+) -> AthleteProfile:
+    """Build AthleteProfile from pre-fetched result rows (matches fetch_athlete_history)."""
+    placings_by_division: Dict[str, List[int]] = {}
+    show_records_by_division_raw: Dict[str, List[Dict]] = {}
+    recent_placings: List[int] = []
+    last_division_info = None
+    last_show_date = None
+    division_info_cache: Dict[str, Optional[DivisionInfo]] = {}
+
+    for result in result_rows[:100]:
+        if not result.get('place'):
+            continue
+
+        division = result.get('division') or {}
+        event = division.get('event') or {}
+        if before_date:
+            if not is_event_before_cutoff(
+                event.get('start_date'),
+                event.get('end_date'),
+                event.get('year'),
+                before_date,
+            ):
+                continue
+
+        div_id = result.get('division_id')
+        if div_id not in division_info_cache:
+            div_info = _division_info_from_nested(division)
+            if div_info is None and div_id:
+                div_info = fetch_division_info(div_id)
+            division_info_cache[div_id] = div_info
+        div_info = division_info_cache.get(div_id)
+
+        competition = event.get('competition') or {}
+        event_name = competition.get('name', '') if isinstance(competition, dict) else ''
+
+        if div_info:
+            key = f"{div_info.enhancement}_{div_info.age_category}"
+            if key not in placings_by_division:
+                placings_by_division[key] = []
+                show_records_by_division_raw[key] = []
+            placings_by_division[key].append(result['place'])
+            show_records_by_division_raw[key].append({
+                'place': result['place'],
+                'event_name': event_name or '',
+            })
+            if len(recent_placings) < 5:
+                recent_placings.append(result['place'])
+            if not last_division_info:
+                last_division_info = div_info
+            if last_show_date is None:
+                last_show_date = result.get('created_at')
+
+    all_placings = []
+    for placings in placings_by_division.values():
+        all_placings.extend(placings)
+
+    total_shows = len(all_placings)
+    wins = sum(1 for p in all_placings if p == 1)
+    div_info_final = last_division_info or DivisionInfo("Unknown", "Unknown", "Unknown")
+
+    show_records_by_division = {
+        key: [
+            ShowRecord(place=r['place'], event_name=r.get('event_name', ''))
+            for r in records
+        ]
+        for key, records in show_records_by_division_raw.items()
+    }
+
+    return AthleteProfile(
+        id=athlete_id,
+        name=name,
+        division=div_info_final.category_type if div_info_final else "Unknown",
+        division_info=div_info_final,
+        recent_placings=recent_placings[:5],
+        placings_by_division=placings_by_division,
+        show_records_by_division=show_records_by_division,
+        total_shows=total_shows,
+        wins=wins,
+        last_show_date=last_show_date,
+    )
+
+
+def create_athlete_profiles_batch(
+    athlete_ids: List[str],
+    before_date: Optional[str] = None,
+    supabase_client=None,
+) -> List[AthleteProfile]:
+    """
+    Batch-fetch AthleteProfiles for a full division in O(1) queries instead of 3*N.
+    Preserves the input order of athlete_ids.
+    """
+    if not athlete_ids:
+        return []
+    supabase = supabase_client or get_supabase_client()
+    if not supabase:
+        return []
+
+    unique_ids = list(dict.fromkeys(str(aid) for aid in athlete_ids if aid))
+    athlete_names: Dict[str, str] = {}
+    for i in range(0, len(unique_ids), 100):
+        chunk = unique_ids[i:i + 100]
+        resp = supabase.table('athlete').select(
+            'id, person:person_id(name)'
+        ).in_('id', chunk).execute()
+        for row in resp.data or []:
+            aid = str(row.get('id') or '')
+            if not aid:
+                continue
+            person = row.get('person')
+            if isinstance(person, list):
+                person = person[0] if person else {}
+            athlete_names[aid] = (person or {}).get('name') or 'Unknown'
+
+    results_by_athlete: Dict[str, List[Dict]] = {aid: [] for aid in athlete_names}
+    select_results = (
+        'id, athlete_id, place, division_id, created_at, '
+        'division:division_id('
+        'event:event_id(start_date, end_date, year, competition:competition_id(name)),'
+        'category:category_id('
+        'category_enhancement:category_enhancement_id(name),'
+        'category_age:category_age_id(name),'
+        'category_type:category_type_id(name)'
+        ')'
+        ')'
+    )
+    found_ids = list(athlete_names.keys())
+    page_size = 1000
+    for i in range(0, len(found_ids), 40):
+        chunk = found_ids[i:i + 40]
+        offset = 0
+        while True:
+            resp = (
+                supabase.table('result')
+                .select(select_results)
+                .in_('athlete_id', chunk)
+                .not_.is_('place', 'null')
+                .order('created_at', desc=True)
+                .order('id')
+                .range(offset, offset + page_size - 1)
+                .execute()
+            )
+            rows = resp.data or []
+            for row in rows:
+                aid = str(row.get('athlete_id') or '')
+                if aid in results_by_athlete:
+                    results_by_athlete[aid].append(row)
+            if len(rows) < page_size:
+                break
+            offset += page_size
+
+    profiles: List[AthleteProfile] = []
+    for aid in unique_ids:
+        if aid not in athlete_names:
+            continue
+        profiles.append(
+            _build_profile_from_rows(
+                aid,
+                athlete_names[aid],
+                results_by_athlete.get(aid, []),
+                before_date=before_date,
+            )
+        )
+    return profiles
 
 
 def create_athlete_profile(athlete_id: str, before_date: Optional[str] = None) -> Optional[AthleteProfile]:
