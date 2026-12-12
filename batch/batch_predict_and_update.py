@@ -418,6 +418,7 @@ def run_batch(
 
             successful_updates = 0
             failed_updates = 0
+            pending_bodies: List[Dict[str, Any]] = []
 
             if predictions:
                 top = predictions[0]
@@ -473,13 +474,17 @@ def run_batch(
                     )
                     successful_updates += 1
                 else:
+                    pending_bodies.append(body)
+
+            if not dry_run and pending_bodies:
+                if len(pending_bodies) == 1:
+                    body = pending_bodies[0]
                     try:
                         status, resp_text = post_json(fn_url, bearer, body)
                         if status >= 400:
                             _LOGGER.error(
-                                "result_id=%s athlete_id=%s: HTTP %s — %s",
-                                result_id,
-                                p.athlete_id,
+                                "result_id=%s: HTTP %s — %s",
+                                body["result_id"],
                                 status,
                                 resp_text[:200] if len(resp_text) > 200 else resp_text,
                             )
@@ -487,13 +492,47 @@ def run_batch(
                         else:
                             successful_updates += 1
                     except Exception as e:
-                        _LOGGER.error(
-                            "result_id=%s athlete_id=%s: Error %s",
-                            result_id,
-                            p.athlete_id,
-                            e,
-                        )
+                        _LOGGER.error("result_id=%s: Error %s", body["result_id"], e)
                         failed_updates += 1
+                else:
+                    for i in range(0, len(pending_bodies), 200):
+                        chunk = pending_bodies[i:i + 200]
+                        try:
+                            status, resp_text = post_json(fn_url, bearer, {"items": chunk})
+                            if status >= 400:
+                                _LOGGER.error(
+                                    "division_id=%s batch(%s): HTTP %s — %s",
+                                    division_id,
+                                    len(chunk),
+                                    status,
+                                    resp_text[:200] if len(resp_text) > 200 else resp_text,
+                                )
+                                failed_updates += len(chunk)
+                            else:
+                                updated_count = len(chunk)
+                                try:
+                                    parsed = json.loads(resp_text) if resp_text else {}
+                                    if isinstance(parsed, dict) and isinstance(parsed.get("updated_count"), int) and not isinstance(parsed.get("updated_count"), bool):
+                                        updated_count = parsed["updated_count"]
+                                except Exception:
+                                    pass
+                                if updated_count < len(chunk):
+                                    _LOGGER.warning(
+                                        "division_id=%s batch(%s): only %s rows matched in DB",
+                                        division_id,
+                                        len(chunk),
+                                        updated_count,
+                                    )
+                                    failed_updates += len(chunk) - updated_count
+                                successful_updates += updated_count
+                        except Exception as e:
+                            _LOGGER.error(
+                                "division_id=%s batch(%s): Error %s",
+                                division_id,
+                                len(chunk),
+                                e,
+                            )
+                            failed_updates += len(chunk)
 
             _LOGGER.info(
                 "division_id=%s: %s successful updates, %s failed",
